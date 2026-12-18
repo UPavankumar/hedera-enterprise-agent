@@ -1,221 +1,66 @@
-# Enterprise Autonomous Accounts Payable Agent
+# Enterprise Accounts Payable Agent on Hedera
 
-> **Author:** [UPavankumar](https://github.com/UPavankumar)  
-> **Built for:** [Hedera AI Agent Bounty — Week 2: Enterprise Agent + Plugin](https://github.com/UPavankumar)
+An accounts-payable workflow that runs itself on Hedera testnet: read an invoice PDF, extract the fields, write an immutable audit record to the Hedera Consensus Service, pay a small HBAR amount, and notify the people who need to know through a custom Hedera Agent Kit plugin.
 
----
+Built for the Hedera AI Agent Bounty, Week 2 (enterprise agent + plugin).
 
-## What It Does
-
-An enterprise-grade Accounts Payable agent that:
-- Accepts invoice PDFs (supporting Malaysian e-Invoice and international standards)
-- **AI-Powered Extraction:** Uses **LLaMA 3.3 70B** with recursive cleaning to extract and structure 80+ invoice fields with near-perfect accuracy.
-- **State & Number Normalization:** Automatically maps addresses to official Malaysian state codes (e.g., Selangor → 10) and cleans currency/OCR artifacts.
-- **Autonomous Approval:** A multi-step autonomous agent executes a full workflow:
-  - Submits an immutable audit record to **Hedera Consensus Service (HCS)**.
-  - Executes a **commercial HBAR transfer** on Hedera testnet.
-  - Notifies stakeholders via a custom-built **Hedera Agent Kit plugin**.
-- **Immutable Ledger:** Maintains a cumulative Excel submission ledger with real-time transaction verification.
-
-All transactions are publicly verifiable on [HashScan Testnet](https://hashscan.io/testnet).
-
----
-
-## Live Demo
-
-| Resource | Link |
-|---|---|
-| HashScan Account | [0.0.9069340](https://hashscan.io/testnet/account/0.0.9069340) |
-| Demo Video | *(X post link)* |
-| GitHub Repo | *(this repo)* |
-
----
-
-## Bounty Requirements Checklist
-
-| Requirement | Status | Evidence |
-|---|---|---|
-| Public GitHub repository | ✅ | This repo |
-| Built using Hedera Agent Kit (Python) | ✅ | `agents/invoice_agent.py` — `HederaLangchainToolkit` |
-| Two non-query Hedera tools | ✅ | `CREATE_TOPIC_TOOL` + `TRANSFER_HBAR_TOOL` + `SUBMIT_TOPIC_MESSAGE_TOOL` |
-| Commercial transaction | ✅ | 0.01 HBAR transfer to `0.0.1001` on testnet |
-| Third-party / custom plugin | ✅ | `enterprise_invoice_plugin` — built from scratch using `BaseToolV2` |
-| Live demo URL or X video | ✅ | *(X post link)* |
-| Enterprise workflow | ✅ | PDF extraction → JSON → HCS audit → HBAR transfer → ledger |
-| Feedback submitted | ✅ | *(feedback link)* |
-
----
-
-## Architecture
+## The workflow
 
 ```
-project/
-├── streamlit_app.py                     ← Streamlit UI
-├── requirements.txt
-├── .env
-│
-├── agents/
-│   └── invoice_agent.py                 ← HederaLangchainToolkit + Groq agent
-│
-├── modules/
-│   ├── extractor.py                     ← PDF → canonical dict
-│   ├── transformer.py                   ← canonical dict → e-Invoice JSON
-│   ├── pdf_reader.py                    ← wrapper for extractor
-│   ├── mapper.py                        ← wrapper for transformer
-│   └── ledger.py                        ← Excel submission ledger
-│
-└── plugins/
-    ├── slack_plugin.py                  ← legacy helper (kept for reference)
-    └── enterprise_invoice_plugin/       ← custom Hedera Agent Kit plugin
-        ├── __init__.py
-        ├── plugin.py                    ← Plugin definition
-        └── tools/
-            └── notify_tool.py           ← BaseToolV2 implementation
+invoice PDF ──▶ extract ──▶ e-Invoice JSON ──▶ create HCS topic
+                                                    │
+                                                    ▼
+                                          submit audit record to HCS
+                                                    │
+                                                    ▼
+                                          transfer 0.01 HBAR (testnet)
+                                                    │
+                                                    ▼
+                              notify_invoice_approval (custom plugin)
+                                       │                    │
+                                       ▼                    ▼
+                                 Slack webhook        approvals log
 ```
 
----
+A LangGraph ReAct agent (`langchain-groq`, Llama 3.3 70B) drives the four Hedera steps in order and is instructed to reuse the exact topic ID and transaction ID each tool returns rather than inventing placeholders. The plugin is loaded through `HederaLangchainToolkit` alongside the core account and consensus plugins, so the notification step is a first-class tool the model can call, not a script after the fact.
 
-## Hedera Tools Used
+## Extraction
 
-| Tool | Plugin | Type | What It Does |
-|---|---|---|---|
-| `CREATE_TOPIC_TOOL` | `core_consensus_plugin` | **Non-query** | Creates `EnterpriseInvoiceAudit` HCS topic |
-| `SUBMIT_TOPIC_MESSAGE_TOOL` | `core_consensus_plugin` | **Non-query** | Writes invoice summary to HCS (immutable audit) |
-| `TRANSFER_HBAR_TOOL` | `core_account_plugin` | **Non-query** | Transfers 0.01 HBAR — commercial transaction |
-| `NOTIFY_INVOICE_APPROVAL_TOOL` | `enterprise_invoice_plugin` | **Custom** | Sends approval notification + writes audit log |
+- `pdfplumber` reads text and tables page by page; tables are flattened to pipe-delimited rows so line items survive.
+- Groq Llama 3.3 70B maps the text to a fixed JSON shape: document number and type (invoice, credit note, debit note, self-billed), dates, currency, seller and buyer blocks (name, TIN, registration, address, contact), line items with quantity, rate, tax, and totals.
+- `modules/transformer.py` turns that into the submission payload with hard rules: numeric state codes, numeric payment modes, `1.00000` exchange-rate precision, no nulls except the two fields the API expects as null, and a duplicate check against the ledger that raises before anything is filed.
+- If the model call fails, a rule-based extractor runs instead, so a single invoice never stops the batch.
 
----
+## The custom plugin
 
-## Custom Plugin: `enterprise_invoice_plugin`
+`plugins/enterprise_invoice_plugin` is written against the Hedera Agent Kit's `BaseToolV2`: a typed parameter model (`invoice_number`, seller, buyer, amount, currency, `topic_id`, `tx_id`), a core action that normalises the call, and a secondary action that posts a Slack message when `SLACK_WEBHOOK_URL` is set and always appends a line to `invoice_approvals.log`. The agent can use it without any change to the kit itself.
 
-Built from scratch following the [Hedera Agent Kit Plugin Architecture](https://docs.hedera.com/hedera/open-source-solutions/ai-studio-on-hedera/hedera-ai-agent-kit/hedera-agent-kit-py/create-py-plugins).
+## Ledger
 
-### Plugin Details
+`modules/ledger.py` keeps `Submission_Ledger.xlsx`: timestamp, source file, invoice number and type, submission status and HTTP code, UUID, Hedera transaction ID, seller, buyer, amount, currency and error. It reloads on start, so the duplicate check and the audit trail survive restarts.
 
-| Field | Value |
-|---|---|
-| Name | `enterprise-invoice-plugin` |
-| Version | `1.0.0` |
-| Pattern | `BaseToolV2` (v4 lifecycle) |
-| Built for | Enterprise AP workflow on Hedera |
-
-### Tool: `NOTIFY_INVOICE_APPROVAL_TOOL`
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `invoice_number` | `string` | ✅ | Invoice number or code |
-| `seller_name` | `string` | ✅ | Vendor/seller company name |
-| `buyer_name` | `string` | ✅ | Buyer company name |
-| `total_amount` | `string` | ✅ | Total payable amount |
-| `currency` | `string` | ❌ | Currency code (default: `MYR`) |
-| `topic_id` | `string` | ✅ | HCS topic ID used for audit message |
-| `tx_id` | `string` | ✅ | HBAR transfer transaction ID |
-
-**What it does:** After the Hedera transactions complete, this tool sends an approval notification to Slack (if webhook configured) and writes an immutable local audit log entry to `invoice_approvals.log`.
-
----
-
-## Invoice Processing Pipeline
-
-```
-PDF Upload
-    ↓
-extractor.py  →  canonical dict (doc_type, lines, totals, seller, buyer)
-    ↓
-transformer.py  →  full e-Invoice JSON (Malaysian LHDN standard, 80+ fields)
-    ↓
-Streamlit UI  →  display line items, totals, structured JSON
-    ↓
-Groq LLaMA 3.1 Agent  →  executes 4 Hedera steps:
-    ├── CREATE_TOPIC_TOOL        (HCS topic: EnterpriseInvoiceAudit)
-    ├── SUBMIT_TOPIC_MESSAGE_TOOL (invoice summary → immutable audit)
-    ├── TRANSFER_HBAR_TOOL       (0.01 HBAR → 0.0.1001)
-    └── NOTIFY_INVOICE_APPROVAL_TOOL (custom plugin → Slack + log)
-    ↓
-SubmissionLedger  →  Submission_Ledger.xlsx
-```
-
----
-
-## Sample Invoice Processed
-
-| Field | Value |
-|---|---|
-| Invoice Number | 2637 |
-| Date | 2026-02-05 |
-| Seller | Global Tech Solutions Sdn Bhd |
-| Buyer | Enterprise Buyer Corp |
-| Subtotal | MYR 4,155.00 |
-| Tax (8% SST) | MYR 332.40 |
-| **Total** | **MYR 4,487.40** |
-| Line Items | 3 (Associate × 2, Designer × 1) |
-
-### Verified Transactions on HashScan Testnet
-
-| Transaction ID | Type | Details |
-|---|---|---|
-| `0.0.9069340@1779914311.372866392` | `CREATE TOPIC` | Topic `0.0.9078008` created |
-| `0.0.9069340@1779914345.589034318` | `SUBMIT MESSAGE` | Invoice audit message submitted |
-| `0.0.9069340@1779914346.871888160` | `CRYPTO TRANSFER` | 0.01 HBAR → `0.0.1001` ✅ |
-
----
-
-## Setup
-
-### 1. Install dependencies
+## Run it
 
 ```bash
 pip install -r requirements.txt
-```
-
-### 2. Configure `.env`
-
-```env
-ACCOUNT_ID=0.0.xxxxx
-PRIVATE_KEY=302...          # DER encoded private key from Hedera Portal
-GROQ_API_KEY=gsk_...
-SLACK_WEBHOOK_URL=          # Optional
-```
-
-> Get a free testnet account at [portal.hedera.com](https://portal.hedera.com/dashboard)
-> Get a free Groq API key at [console.groq.com](https://console.groq.com/keys)
-
-### 3. Run
-
-```bash
+cp .env.example .env      # ACCOUNT_ID, PRIVATE_KEY, GROQ_API_KEY, RECEIVER_ID, HBAR_AMOUNT, SLACK_WEBHOOK_URL
 streamlit run streamlit_app.py
 ```
 
----
+Upload a PDF in the Streamlit UI and the agent runs the workflow. `.env` is gitignored; keys are read from the environment only.
 
-## Requirements
+## What it produced
 
-```
-streamlit
-pandas
-openpyxl
-pdfplumber
-python-dotenv
-requests
-langchain
-langchain-groq
-langgraph
-hedera-agent-kit
-```
+- Testnet account `0.0.9069340`, visible on [HashScan](https://hashscan.io/testnet/account/0.0.9069340).
+- A new HCS topic per approved invoice, with the invoice summary submitted as an immutable message and the topic ID reused in the next step.
+- A 0.01 HBAR transfer to `0.0.1001` on testnet, with the transaction ID carried into the notification.
+- The custom plugin called through the toolkit, posting to Slack when a webhook is set and always writing the audit line.
 
----
+Older testnet transactions are outside the public mirror node's retention window, so the ledger file in this repo is the record of the runs, not a live transaction list.
 
-## Agent Execution Mode
+## Notes and limits
 
-| Mode | Value |
-|---|---|
-| Execution | `AgentMode.AUTONOMOUS` |
-| LLM | Groq `llama-3.3-70b-versatile` |
-| Plugins | `core_account_plugin`, `core_consensus_plugin`, `enterprise_invoice_plugin` |
-| Network | Hedera Testnet |
-
----
-
-## License
-
-Apache 2.0
+- Testnet only. Nothing here moves real money, and the HBAR amount is configurable through `HBAR_AMOUNT`.
+- Sample seller and buyer values in the transformer are placeholders for master data that a real deployment would hold per tenant.
+- Extraction accuracy depends on the PDF having a text layer; scanned invoices would need OCR first.
+- The ledger is a local Excel file, not a database.
