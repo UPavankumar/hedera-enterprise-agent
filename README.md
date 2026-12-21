@@ -1,7 +1,9 @@
 # Enterprise Autonomous Accounts Payable Agent
 
 > **Author:** [UPavankumar](https://github.com/UPavankumar)  
-> **Built for:** [Hedera AI Agent Bounty — Week 2: Enterprise Agent + Plugin](https://github.com/UPavankumar)
+> **Built for:** Hedera AI Agent Bounty — Week 2: Enterprise Agent + Plugin
+
+> **Model note (Dec 2026):** the run recorded below used Groq's `llama-3.3-70b-versatile`. Groq has since moved that model to its enterprise tier, so re-running the agent today needs a model swap in `modules/ai_extractor.py` and `agents/invoice_agent.py` (for example `openai/gpt-oss-120b`). The HashScan transactions below are from the original run.
 
 ---
 
